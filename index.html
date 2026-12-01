@@ -126,7 +126,7 @@ body.locked .top,body.locked .app{display:none}
 <label class="btn p" style="cursor:pointer" tabindex="0" role="button">📄 Charger un fichier (PDF, Word, texte)<input id="file" type="file" accept=".pdf,.docx,.txt,.html,.htm" hidden></label>
 <button id="pb" style="margin-top:8px">📋 Coller le texte (depuis The Table)</button>
 <p class="hint" id="info">Le texte du PDF est découpé en diapositives.</p>
-<h2>Bibliothèque (<span id="lc">0</span>)</h2><div id="lib"></div>
+<h2>Bibliothèque (<span id="lc">0</span>)</h2><p class="hint" id="sync" style="color:#b42318;margin:0 0 6px"></p><div id="lib"></div>
 <h2>Découpage</h2>
 <select id="mode"><option value="num">Par numéro de paragraphe (1, 2, 3…)</option><option value="para">Par bloc de texte (sauts de ligne)</option><option value="page">Une diapositive par page</option></select>
 <label>Longueur max. par diapositive : <span id="nbv">260</span> caractères</label><input id="nb" type="range" min="100" max="700" step="20" value="260">
@@ -211,7 +211,9 @@ const norm=t=>t.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
 function idb(){return new Promise(r=>{try{const q=indexedDB.open("eglise",1);q.onupgradeneeded=()=>q.result.createObjectStore("s",{keyPath:"id"});q.onsuccess=()=>{db=q.result;r()};q.onerror=()=>r()}catch(e){r()}})}
 function dbAll(){return new Promise(r=>{if(!db)return r([]);try{const q=db.transaction("s").objectStore("s").getAll();q.onsuccess=()=>r(q.result||[]);q.onerror=()=>r([])}catch(e){r([])}})}
 function dbOp(f){if(!db)return;try{f(db.transaction("s","readwrite").objectStore("s"))}catch(e){}}
-function saveS(o){LIB=LIB.filter(x=>x.id!==o.id);LIB.push(o);dbOp(st=>st.put(o));renderLib();
+function cleanPages(p){const bad=/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+  return(p||[]).map(L=>(L||[]).map(l=>({t:String(l.t||"").replace(bad,""),g:!!l.g})).filter(l=>l.t))}
+function saveS(o){o.pages=cleanPages(o.pages);LIB=LIB.filter(x=>x.id!==o.id);LIB.push(o);dbOp(st=>st.put(o));renderLib();
   cloud(()=>SB.from("predications").upsert({id:o.id,code:o.code||"",title:o.title,pages:o.pages,last_used_at:new Date().toISOString()}),"la prédication")}
 function touch(o){o.used=Date.now();dbOp(st=>st.put(o));renderLib();cloud(()=>SB.from("predications").update({last_used_at:new Date().toISOString()}).eq("id",o.id),"l'historique")}
 function renderLib(){
@@ -235,8 +237,8 @@ function search(){
   try{$("dlg").showModal()}catch(e){msg("« "+q+" » n’existe pas dans la bibliothèque. Récupérez le PDF sur The Table ou branham.fr puis chargez-le.")}
 }
 let pages=[],slides=[],cur=0,blank=false,pw=null,curTitle="",dirty=false,LAST=null;
-try{const WK="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";pdfjsLib.GlobalWorkerOptions.workerSrc=WK;
-  pdfjsLib.GlobalWorkerOptions.workerPort=new Worker(URL.createObjectURL(new Blob([`importScripts("${WK}")`],{type:"application/javascript"})))}catch(e){}
+let WKURL=null;try{const WK="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";pdfjsLib.GlobalWorkerOptions.workerSrc=WK;
+  WKURL=URL.createObjectURL(new Blob([`importScripts("${WK}")`],{type:"application/javascript"}))}catch(e){}
 
 function paint(el,sl){
   const d=el.ownerDocument;let t=el._t;const text=sl.t||"";
@@ -329,8 +331,11 @@ document.addEventListener("keydown",key);
 $("file").onchange=async e=>{
   const f=e.target.files[0];e.target.value="";if(!f||!okLose())return;
   $("info").textContent="Lecture du fichier…";if(!/\.pdf$/i.test(f.name)){await loadOther(f);return}
+  let ww=null,task=null;
   try{
-    const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;
+    const data=await f.arrayBuffer();try{ww=WKURL?new Worker(WKURL):null}catch(e){ww=null}
+    task=pdfjsLib.getDocument(ww?{data,worker:new pdfjsLib.PDFWorker({port:ww})}:{data});
+    const pdf=await task.promise;
     rb=null;pages=[];
     for(let i=1;i<=pdf.numPages;i++){
       const tc=await(await pdf.getPage(i)).getTextContent();
@@ -353,7 +358,8 @@ $("file").onchange=async e=>{
     const o={id:code||nm,code,title:tl,pages,added:Date.now(),used:Date.now()};saveS(o);
     try{$("dlg").close()}catch(e){}
     curTitle=tl;cur=0;cut();LAST={kind:"lib",id:o.id};saveState();
-  }catch(err){$("info").textContent="Impossible de lire ce PDF."}
+  }catch(err){console.warn("ACC pdf",err);$("info").textContent="Impossible de lire ce PDF."}
+  finally{try{task&&task.destroy()}catch(e){}try{ww&&ww.terminate()}catch(e){}}
 };
 let pMode=$("mode").value,pNb=$("nb").value;
 $("mode").onchange=()=>{if(!okLose()){$("mode").value=pMode;return}pMode=$("mode").value;saveState();cut()};
@@ -457,7 +463,7 @@ $("pall").onclick=()=>{if(!PROG.length){msg("Le programme est vide.");return}if(
 /* ===== Base de données partagée (Supabase) + copie de secours sur l'appareil ===== */
 let SB=null;try{if(CONFIG.SUPABASE_URL&&CONFIG.SUPABASE_KEY&&window.supabase)SB=supabase.createClient(CONFIG.SUPABASE_URL,CONFIG.SUPABASE_KEY)}catch(e){}
 let warnT=0,stT=null,restoring=false;
-async function cloud(fn,label){if(!SB)return true;try{const r=await fn();if(r&&r.error)throw r.error;return true}catch(e){console.warn("ACC",label,e);if(Date.now()-warnT>4000){warnT=Date.now();msg("⚠️ Impossible d’enregistrer "+label+" en ligne. Détail : "+((e&&(e.message||e.code))||e))}return false}}
+async function cloud(fn,label){if(!SB)return true;try{const r=await fn();if(r&&r.error)throw r.error;if(label==="la prédication"||label==="l’ancienne bibliothèque")$("sync").textContent="";return true}catch(e){$("sync").textContent="⚠️ "+label.replace(/^la |^l’|^le /,"")+" non enregistré(e) en ligne ("+((e&&(e.message||e.code))||e)+"). Rechargez la page pour réessayer.";console.warn("ACC",label,e);if(Date.now()-warnT>4000){warnT=Date.now();msg("⚠️ Impossible d’enregistrer "+label+" en ligne. Détail : "+((e&&(e.message||e.code))||e))}return false}}
 let pend=false;
 function saveState(){if(restoring||document.body.classList.contains("locked"))return;pend=true;clearTimeout(stT);stT=setTimeout(flushState,1200)}
 function flushState(){if(!pend)return;pend=false;clearTimeout(stT);const d={set:getSet(),last:LAST,slide:cur,at:Date.now()};try{localStorage.setItem("acc-etat",JSON.stringify(d))}catch(e){}dbOp(s=>s.put({id:"__etat__",data:d}));cloud(()=>SB.from("etat").upsert({id:1,data:d,updated_at:new Date().toISOString()}),"la dernière utilisation")}
